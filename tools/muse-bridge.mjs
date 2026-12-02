@@ -15,23 +15,25 @@
 import { spawn } from 'node:child_process'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 
 const MUSE_DIR = process.env.MUSE_DIR || String.raw`D:\工作空间\2026-10-21-20-16-08\tools\Muse-Chat-MCP`
 const BASE = process.env.MUSE_BASE || 'http://127.0.0.1:8787'
 const MODEL = process.env.MUSE_MODEL || 'muse-spark-1.3'
 const TIMEOUT = Number(process.env.MUSE_TIMEOUT_MS || 240_000)
 
-// 代理：优先用环境变量；没有就试几个本机常见端口。
-// muse.ai 在国内被墙，所以这一步必须有代理；但端口不该写死——
-// 你的代理软件端口会变，或根本不开着。
-const PROXY_CANDIDATES = [
-  process.env.MUSE_PROXY,
-  process.env.HTTPS_PROXY,
-  process.env.https_proxy,
-  'http://127.0.0.1:12334',
-  'http://127.0.0.1:7890',
-  'http://127.0.0.1:7897',
-].filter(Boolean)
+// ── 固定节点方案 ────────────────────────────────────────────────
+// 为什么必须固定：Muse 账号是 Meta 的，风控看「账号 + 设备指纹 + 出口 IP」的三元组稳定性。
+// 换节点 = 换 IP = 看起来像账号被盗用，最容易被风控。所以这里只认一个节点，
+// 永不自动轮换；节点失效就报错停下，由主人来换。
+//
+// 节点来源（优先级）：
+//   1. $MUSE_NODE_CONFIG —— 指向 Hiddify 的配置文件 json
+//   2. ~/dsh-muse/node.txt —— 订阅链接（tuic://…），这里自动生成 sing-box 配置
+//   3. 已经在跑的本地代理 —— 直接用，不接管
+const HIDDIFY_CLI = process.env.HIDDIFY_CLI || String.raw`D:\Hiddify\HiddifyCli.exe`
+const NODE_FILE = process.env.MUSE_NODE_FILE || join(process.env.USERPROFILE || '', 'dsh-muse', 'node.txt')
+const NODE_CONFIG = process.env.MUSE_NODE_CONFIG || ''
 
 async function proxyAlive(p) {
   try {
@@ -43,10 +45,95 @@ async function proxyAlive(p) {
   } catch { return false }
 }
 
-let PROXY = null
-for (const p of [...new Set(PROXY_CANDIDATES)]) {
-  if (await proxyAlive(p)) { PROXY = p; break }
+const log = (...a) => process.stderr.write(`[muse-bridge] ${a.join(' ')}\n`)
+
+async function nodeAlive() {
+  for (const p of ['http://127.0.0.1:12334', 'http://127.0.0.1:7890', 'http://127.0.0.1:7897']) {
+    if (await proxyAlive(p)) return p
+  }
+  return null
 }
+
+// 把 tuic:// 订阅链接写成 sing-box 能用的配置
+async function configFromNodeUrl(url) {
+  const u = new URL(url)
+  const q = u.searchParams
+  const cfg = {
+    log: { level: 'warn' },
+    outbounds: [{
+      type: 'tuic',
+      tag: 'muse-node',
+      server: u.hostname,
+      server_port: Number(u.port || 443),
+      uuid: decodeURIComponent(u.username || ''),
+      password: decodeURIComponent(u.password || ''),
+      congestion_control: q.get('congestion_control') || 'bbr',
+      udp_relay_mode: q.get('udp_relay_mode') || 'native',
+      heartbeat: '10s',
+      tls: {
+        enabled: true,
+        server_name: q.get('sni') || u.hostname,
+        insecure: q.get('allowInsecure') === '1',
+        alpn: (q.get('alpn') || 'h3').split(','),
+      },
+    }],
+    route: {
+      rules: [{ action: 'hijack-dns' }, { protocol: 'dns', action: 'hijack-dns' }],
+      final: 'muse-node',
+      auto_detect_interface: true,
+    },
+    dns: { servers: [{ tag: 'dns-out', address: '1.1.1.1', detour: 'muse-node' }] },
+  }
+  const out = join(tmpdir(), 'muse-node-config.json')
+  const { writeFileSync } = await import('node:fs')
+  writeFileSync(out, JSON.stringify(cfg, null, 2), 'utf8')
+  return out
+}
+
+// 起代理：只用固定节点。失败就报告，不换别的节点。
+async function startFixedNode() {
+  const { existsSync, readFileSync } = await import('node:fs')
+  if (!existsSync(HIDDIFY_CLI)) { log('没有 HiddifyCli，无法自动起代理'); return false }
+
+  let cfg = NODE_CONFIG
+  if (!cfg && existsSync(NODE_FILE)) {
+    try {
+      const url = readFileSync(NODE_FILE, 'utf8').trim()
+      if (url.startsWith('tuic://') || url.startsWith('vless://') || url.startsWith('vmess://')) {
+        cfg = await configFromNodeUrl(url)
+        log('已从 node.txt 生成固定节点配置')
+      } else if (url.endsWith('.json') && existsSync(url)) {
+        cfg = url
+      }
+    } catch (e) { log('读 node.txt 失败:', e.message) }
+  }
+  if (!cfg) { log('找不到固定节点配置（node.txt 或 MUSE_NODE_CONFIG）'); return false }
+
+  log('启动固定节点代理…')
+  try {
+    const child = spawn(HIDDIFY_CLI, ['run', '-c', cfg, '--in-proxy-port', '12334', '--web-port', '6757', '--log', 'warn'], {
+      cwd: tmpdir(),
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    child.unref()
+    for (let i = 0; i < 25; i++) {
+      await new Promise(r => setTimeout(r, 1000))
+      if (await proxyAlive('http://127.0.0.1:12334')) { log('固定节点已就绪'); return true }
+    }
+  } catch (e) {
+    log('代理启动失败:', e.message)
+  }
+  log('固定节点没起来 —— 节点可能已失效，请换一个节点（改 ~/dsh-muse/node.txt）')
+  return false
+}
+
+let PROXY = await nodeAlive()
+if (!PROXY && await startFixedNode()) {
+  PROXY = 'http://127.0.0.1:12334'
+}
+if (PROXY) log(`使用代理 ${PROXY}`)
 
 const arg = (n) => {
   const i = process.argv.indexOf(`--${n}`)
@@ -62,8 +149,6 @@ if (!question) {
   console.error('用法: node muse-bridge.mjs "问题"')
   process.exit(2)
 }
-
-const log = (...a) => process.stderr.write(`[muse-bridge] ${a.join(' ')}\n`)
 
 async function shimUp() {
   try {
@@ -96,8 +181,19 @@ async function ensureShim() {
   return false
 }
 
+if (!PROXY) {
+  console.error(
+    '【节点不可用】固定节点连不上，无法访问 muse.ai。\n' +
+    '  · 节点可能已失效、到期，或本机代理软件没运行\n' +
+    '  · 换一个节点：把新的订阅链接写进 ' + NODE_FILE + '（覆盖原内容）\n' +
+    '  · 或手动打开 Hiddify 选好节点后重试\n' +
+    '  · 在换节点之前，这条链路会一直失败（不会自动换别的节点，避免账号风控）'
+  )
+  process.exit(3)
+}
+
 if (!(await ensureShim())) {
-  console.error('无法连接 Muse（shim 起不来）。检查 VPN/代理是否已开启，以及 muse.ai 是否可访问。')
+  console.error('【Muse 浏览器通道起不来】代理是通的，但 shim 启动失败。检查 Muse 的 Chrome profile 是否被占用。')
   process.exit(1)
 }
 
