@@ -103,7 +103,17 @@ async function configFromNodeUrl(url) {
 }
 
 // 起代理：只用固定节点。失败就报告，不换别的节点。
+//
+// ⚠️ 重要：这个函数默认不执行。
+// 之前它会自动拉起 HiddifyCli，而 HiddifyCli 会占用 12334 和 17078 端口，
+// 导致用户自己的 Hiddify GUI 起不来（显示「无法连接」）——这是踩过的坑。
+// 现在只在显式设置 MUSE_AUTOSTART_PROXY=1 时才自动起。
+// 默认行为：只用用户已经开好的代理；没开就报错，让用户自己开。
 async function startFixedNode() {
+  if (process.env.MUSE_AUTOSTART_PROXY !== '1') {
+    log('不自动起代理（默认关闭，避免占用用户 Hiddify 的端口）')
+    return false
+  }
   const { existsSync, readFileSync } = await import('node:fs')
   if (!existsSync(HIDDIFY_CLI)) { log('没有 HiddifyCli，无法自动起代理'); return false }
 
@@ -195,11 +205,11 @@ async function ensureShim() {
 
 if (!PROXY) {
   console.error(
-    '【节点不可用】固定节点连不上，无法访问 muse.ai。\n' +
-    '  · 节点可能已失效、到期，或本机代理软件没运行\n' +
-    '  · 换一个节点：把新的订阅链接写进 ' + NODE_FILE + '（覆盖原内容）\n' +
-    '  · 或手动打开 Hiddify 选好节点后重试\n' +
-    '  · 在换节点之前，这条链路会一直失败（不会自动换别的节点，避免账号风控）'
+    '【连不上 Muse】本机没有可用的代理。\n' +
+    '  · 请先自己打开 Hiddify（或你用的代理软件）并连上，\n' +
+    '    然后重试 —— 这个脚本不会再自动替你启动代理（会占掉你 Hiddify 的端口）\n' +
+    '  · 如果你想让它自动起代理，设环境变量 MUSE_AUTOSTART_PROXY=1（会占用 12334/17078）\n' +
+    '  · muse.ai 在国内被墙，没有代理一定连不上'
   )
   process.exit(3)
 }
