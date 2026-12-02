@@ -35,14 +35,26 @@ const HIDDIFY_CLI = process.env.HIDDIFY_CLI || String.raw`D:\Hiddify\HiddifyCli.
 const NODE_FILE = process.env.MUSE_NODE_FILE || join(process.env.USERPROFILE || '', 'dsh-muse', 'node.txt')
 const NODE_CONFIG = process.env.MUSE_NODE_CONFIG || ''
 
-async function proxyAlive(p) {
-  try {
-    const c = new AbortController()
-    const t = setTimeout(() => c.abort(), 1500)
-    const r = await fetch('https://muse.ai/', { method: 'HEAD', signal: c.signal })
-    clearTimeout(t)
-    return r.ok || r.status < 500
-  } catch { return false }
+// 探测代理是否真的可用。
+//
+// 两个坑：
+// 1) Node 内置 fetch 不认 HTTP_PROXY（Node 26 连 NODE_USE_ENV_PROXY 也不认），
+//    用 fetch 探测等于在直连，必然误判成「节点失效」。
+// 2) muse.ai 对 HEAD 的响应不完整，也不能拿来判断。
+// 所以探测一律走 curl -x，明确指定代理；curl 用绝对路径，避免 spawn 找不到。
+const CURL = process.env.CURL_PATH || 'C:\\WINDOWS\\system32\\curl.exe'
+function proxyAlive(p) {
+  return new Promise(resolve => {
+    const child = spawn(CURL, ['-s', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '8', '-x', p, 'https://api.ipify.org'], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    let out = ''
+    child.stdout.on('data', d => { out += d })
+    const timer = setTimeout(() => { try { child.kill() } catch {} resolve(false) }, 12000)
+    child.on('close', () => { clearTimeout(timer); resolve(out.trim() === '200') })
+    child.on('error', () => { clearTimeout(timer); resolve(false) })
+  })
 }
 
 const log = (...a) => process.stderr.write(`[muse-bridge] ${a.join(' ')}\n`)
