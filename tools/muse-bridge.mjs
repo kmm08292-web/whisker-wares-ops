@@ -45,14 +45,21 @@ const NODE_CONFIG = process.env.MUSE_NODE_CONFIG || ''
 // 所以探测一律走 curl -x，明确指定代理；curl 用绝对路径，避免 spawn 找不到。
 const CURL = process.env.CURL_PATH || 'C:\\WINDOWS\\system32\\curl.exe'
 function proxyAlive(p) {
+  // p === 'DIRECT' 表示不走任何代理，直接测试直连是否可达。
+  // 直连测 api.ipify.org 会被墙（假阴性），改测 muse.ai 本身——
+  // 我们真正关心的就是它能不能通。
+  const target = p === 'DIRECT' ? 'https://muse.ai/' : 'https://api.ipify.org'
+  const args = p === 'DIRECT'
+    ? ['-s', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '10', target]
+    : ['-s', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '8', '-x', p, target]
   return new Promise(resolve => {
-    const child = spawn(CURL, ['-s', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '8', '-x', p, 'https://api.ipify.org'], {
+    const child = spawn(CURL, args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
     })
     let out = ''
     child.stdout.on('data', d => { out += d })
-    const timer = setTimeout(() => { try { child.kill() } catch {} resolve(false) }, 12000)
+    const timer = setTimeout(() => { try { child.kill() } catch {} resolve(false) }, 15000)
     child.on('close', () => { clearTimeout(timer); resolve(out.trim() === '200') })
     child.on('error', () => { clearTimeout(timer); resolve(false) })
   })
@@ -183,6 +190,14 @@ async function startFixedNode() {
 }
 
 let PROXY = await nodeAlive()
+
+// 直连探测：如果 muse.ai 本来就能通（比如软路由网关模式 / 透明代理），
+// 就不需要任何本地代理，直接用直连。
+// 这个必须放在「找不到本地代理就报错」之前，否则软路由场景会误判。
+if (!PROXY && await proxyAlive('DIRECT')) {
+  PROXY = 'DIRECT'
+  log('muse.ai 可直连（软路由网关模式或透明代理），不用本地代理')
+}
 if (!PROXY && await startFixedNode()) {
   PROXY = 'http://127.0.0.1:12334'
 }
@@ -218,12 +233,15 @@ async function ensureShim() {
     log('没有可用代理（muse.ai 在国内被墙，需要代理或 VPN）')
     return false
   }
-  log(`shim 未启动，用代理 ${PROXY} 拉起…`)
+  log(`shim 未启动，用 ${PROXY === 'DIRECT' ? '直连' : PROXY} 拉起…`)
   const child = spawn(process.execPath, [server, '--serve-only'], {
     cwd: MUSE_DIR,
     detached: true,
     stdio: 'ignore',
-    env: { ...process.env, MUSE_PROXY: PROXY, MUSE_HEADLESS: process.env.MUSE_HEADLESS || '1' },
+    // DIRECT 时不要传 MUSE_PROXY，让 shim 自己直连
+    env: PROXY === 'DIRECT'
+      ? { ...process.env, MUSE_PROXY: '', MUSE_HEADLESS: process.env.MUSE_HEADLESS || '1' }
+      : { ...process.env, MUSE_PROXY: PROXY, MUSE_HEADLESS: process.env.MUSE_HEADLESS || '1' },
   })
   child.unref()
   for (let i = 0; i < 40; i++) {
