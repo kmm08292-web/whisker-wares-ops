@@ -13,6 +13,7 @@
  * 需要 VPN/代理才能访问 muse.ai；shim 未启动时本脚本会自动拉起。
  */
 import { spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -60,10 +61,40 @@ function proxyAlive(p) {
 const log = (...a) => process.stderr.write(`[muse-bridge] ${a.join(' ')}\n`)
 
 async function nodeAlive() {
-  for (const p of ['http://127.0.0.1:12334', 'http://127.0.0.1:7890', 'http://127.0.0.1:7897']) {
+  const candidates = [
+    process.env.MUSE_PROXY,
+    process.env.HTTPS_PROXY,
+    process.env.https_proxy,
+    ...systemProxies(),
+    'http://127.0.0.1:12334',
+    'http://127.0.0.1:7890',
+    'http://127.0.0.1:7897',
+  ].filter(Boolean)
+  for (const p of [...new Set(candidates)]) {
     if (await proxyAlive(p)) return p
   }
   return null
+}
+
+// 读 Windows 系统代理（设置 → 网络和 Internet → 代理）。
+// 软路由上跑 Clash 时把系统代理指向它，这里就会自动跟着用，不需要改代码。
+function systemProxies() {
+  if (process.platform !== 'win32') return []
+  try {
+    const { execFileSync } = createRequire(import.meta.url)('node:child_process')
+    const out = execFileSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', '/v', 'ProxyServer'], { encoding: 'utf8' })
+    const m = out.match(/ProxyServer\s+REG_SZ\s+(\S+)/)
+    if (!m) return []
+    const raw = m[1]
+    const list = []
+    for (const part of raw.split(';')) {
+      const eq = part.indexOf('=')
+      const host = eq >= 0 ? part.slice(eq + 1) : part
+      list.push(`http://${host.replace(/^https?:\/\//, '')}`)
+    }
+    return list
+  } catch { return []
+  }
 }
 
 // 把 tuic:// 订阅链接写成 sing-box 能用的配置
